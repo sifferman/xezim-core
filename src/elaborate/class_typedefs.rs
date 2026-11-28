@@ -190,14 +190,20 @@ fn specialized_class_scope_width_at(
                 if let Some(e) = expr
                     && !cls.type_param_names.iter().any(|t| t == &pn.name)
                 {
-                    overrides.insert(pn.name.clone(), eval_const_expr_val(e, &defaults));
+                    overrides.insert(
+                        pn.name.clone(),
+                        class_const_value(cls.property_types.get(&pn.name), e, &defaults),
+                    );
                 }
             }
             _ => {
                 if let Some(pn) = cls.param_order.get(i)
                     && !cls.type_param_names.iter().any(|t| t == pn)
                 {
-                    overrides.insert(pn.clone(), eval_const_expr_val(arg, &defaults));
+                    overrides.insert(
+                        pn.clone(),
+                        class_const_value(cls.property_types.get(pn), arg, &defaults),
+                    );
                 }
             }
         }
@@ -250,13 +256,13 @@ fn class_default_values(
 ) -> HashMap<String, Value> {
     let mut params: HashMap<String, Value> = bound.clone();
     for (pn, init) in &cls.param_defaults {
-        if bound.contains_key(pn) {
-            continue;
-        }
-        if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
-            params.insert(pn.clone(), v);
-        }
+        let data_type = cls.property_types.get(pn);
+        let value = match (bound.get(pn), init) {
+            (Some(value), _) => value.clone(),
+            (None, Some(init)) => class_const_value(data_type, init, &params),
+            (None, None) => continue,
+        };
+        params.extend(class_const_bindings(pn, data_type, value, &params));
     }
     params
 }

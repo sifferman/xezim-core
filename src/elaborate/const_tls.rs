@@ -218,6 +218,16 @@ pub(super) fn set_typedef_widths_tls(widths: &TypedefTable) {
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = Some(widths.shared_map()));
 }
 
+/// Run `f` with the typedef width and body snapshots; `None` when `f`
+/// returns it or no elaboration has installed them.
+pub(super) fn with_typedef_snapshots<R>(
+    f: impl FnOnce(&HashMap<String, u32>, &HashMap<String, DataType>) -> Option<R>,
+) -> Option<R> {
+    TYPEDEF_TYPES_TLS.with(|types| {
+        TYPEDEF_WIDTHS_TLS.with(|widths| f(widths.borrow().as_ref()?, types.borrow().as_ref()?))
+    })
+}
+
 /// Look up `name` in the global parameter fallback (package/$unit params).
 pub(super) fn param_fallback_get(name: &str) -> Option<Value> {
     PARAM_FALLBACK_TLS.with(|c| c.borrow().get(name).cloned())

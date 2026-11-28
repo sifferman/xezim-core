@@ -123,6 +123,10 @@ pub fn elaborate_module_with_defs(
         }) {
             hoist_package_params(defs, &mut elab);
         }
+        // §6.20.2, §10.9: class elaboration in the loop below packs the
+        // assignment patterns of class constants against the typedef snapshots.
+        set_typedef_types_tls(&elab.typedef_types);
+        set_typedef_widths_tls(&elab.typedefs);
         for def in defs.values() {
             match def {
                 Definition::Typedef(_) => {}

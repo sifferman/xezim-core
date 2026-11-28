@@ -45,8 +45,8 @@ pub(super) struct ClassConstDecl {
     /// Header parameter names (type and value) in order, for positional
     /// `#(...)` arguments.
     header_order: Vec<String>,
-    /// Every value constant with its default initializer.
-    values: Vec<(String, Option<Expression>)>,
+    /// Every value constant with its declared type and default initializer.
+    values: Vec<(String, DataType, Option<Expression>)>,
     /// The base class (§8.13): its constants are visible through this
     /// class's scope too.
     extends: Option<String>,
@@ -61,10 +61,13 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     let mut values = Vec::new();
     for p in &c.params {
         match &p.kind {
-            ParameterKind::Data { assignments, .. } => {
+            ParameterKind::Data {
+                data_type,
+                assignments,
+            } => {
                 for a in assignments {
                     header_order.push(a.name.name.clone());
-                    values.push((a.name.name.clone(), a.init.clone()));
+                    values.push((a.name.name.clone(), data_type.clone(), a.init.clone()));
                 }
             }
             ParameterKind::Type { assignments } => {
@@ -74,11 +77,15 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     }
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let ParameterKind::Data { assignments, .. } = &pd.kind {
+            if let ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
                 values.extend(
                     assignments
                         .iter()
-                        .map(|a| (a.name.name.clone(), a.init.clone())),
+                        .map(|a| (a.name.name.clone(), data_type.clone(), a.init.clone())),
                 );
             }
         }
@@ -101,6 +108,40 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
             })
             .unwrap_or_default(),
     }
+}
+
+/// §6.20.2, §10.9: the value of `init`, the default or `#(...)` argument of
+/// a class constant, with names read from `consts`. Packs an assignment
+/// pattern against `data_type` when the caller passes a type.
+pub(super) fn class_const_value<P: ParamLookup>(
+    data_type: Option<&DataType>,
+    init: &Expression,
+    consts: &P,
+) -> Value {
+    with_typedef_snapshots(|widths, types| {
+        pack_typed_pattern(data_type?, init, consts, widths, types)
+    })
+    .unwrap_or_else(|| {
+        eval_const_expr_val_inner(init, consts, &mut const_context::Types::default())
+    })
+}
+
+/// §6.20.2, §7.2.1: the class constant `name` and, for a packed-struct
+/// `data_type`, its members under their dotted names (`Cfg.Width`).
+pub(super) fn class_const_bindings(
+    name: &str,
+    data_type: Option<&DataType>,
+    value: Value,
+    consts: &HashMap<String, Value>,
+) -> Vec<(String, Value)> {
+    let mut bindings = Vec::new();
+    if let Some(fields) = with_typedef_snapshots(|widths, types| {
+        flatten_struct_fields(data_type?, consts, widths, types)
+    }) {
+        register_struct_param_members(|k, v| bindings.push((k, v)), name, &value, &fields);
+    }
+    bindings.push((name.to_string(), value));
+    bindings
 }
 
 /// §8.13 / §8.23: the constants a class inherits — each ancestor's
@@ -126,7 +167,7 @@ fn inherited_class_consts(
         if guard > 64 {
             break;
         }
-        for (n, _) in &decl.values {
+        for (n, ..) in &decl.values {
             if own.contains(n) || out.iter().any(|(o, _)| o == n) {
                 continue;
             }
@@ -187,7 +228,7 @@ pub(super) fn register_class_consts(
     }
     if !class_has_value_params(c) {
         let consts = class_const_scope(c, Some(&elab.parameters));
-        for (name, _) in &decl.values {
+        for (name, ..) in &decl.values {
             let Some(v) = consts.get(name) else {
                 continue;
             };
@@ -320,7 +361,7 @@ pub(super) fn class_spec_consts(
         return None;
     }
     let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
-    let mut overrides: HashMap<String, Value> = HashMap::default();
+    let mut overrides: HashMap<String, &Expression> = HashMap::default();
     for (i, (name, e)) in args.iter().enumerate() {
         let Some(e) = e else {
             continue;
@@ -332,7 +373,7 @@ pub(super) fn class_spec_consts(
                 None => continue,
             },
         };
-        overrides.insert(pname, eval_const_expr_val_inner(e, params, &mut const_context::Types::default()));
+        overrides.insert(pname, e);
     }
     // Header parameters first: the base's arguments may read them.
     let mut env = params.clone();
@@ -340,16 +381,17 @@ pub(super) fn class_spec_consts(
     let header_count = decl
         .values
         .iter()
-        .take_while(|(n, _)| decl.header_order.contains(n))
+        .take_while(|(n, ..)| decl.header_order.contains(n))
         .count();
-    for (n, init) in &decl.values[..header_count] {
+    for (n, data_type, init) in &decl.values[..header_count] {
         let v = match (overrides.remove(n), init) {
-            (Some(v), _) => v,
-            (None, Some(init)) => eval_const_expr_val(init, &env),
+            (Some(argument), _) => class_const_value(Some(data_type), argument, params),
+            (None, Some(init)) => class_const_value(Some(data_type), init, &env),
             (None, None) => continue,
         };
-        env.insert(n.clone(), v.clone());
-        own.push((n.clone(), v));
+        let bindings = class_const_bindings(n, Some(data_type), v, &env);
+        env.extend(bindings.iter().cloned());
+        own.extend(bindings);
     }
     if let Some(base) = &decl.extends {
         let mut inherited = Vec::new();
@@ -360,14 +402,15 @@ pub(super) fn class_spec_consts(
             out.extend(inherited);
         }
     }
-    for (n, init) in &decl.values[header_count..] {
+    for (n, data_type, init) in &decl.values[header_count..] {
         let v = match (overrides.remove(n), init) {
-            (Some(v), _) => v,
-            (None, Some(init)) => eval_const_expr_val(init, &env),
+            (Some(argument), _) => class_const_value(Some(data_type), argument, params),
+            (None, Some(init)) => class_const_value(Some(data_type), init, &env),
             (None, None) => continue,
         };
-        env.insert(n.clone(), v.clone());
-        own.push((n.clone(), v));
+        let bindings = class_const_bindings(n, Some(data_type), v, &env);
+        env.extend(bindings.iter().cloned());
+        own.extend(bindings);
     }
     out.extend(own);
     Some(())
@@ -762,19 +805,23 @@ pub(super) fn class_const_scope(
             params.insert(n, v);
         }
     }
-    let mut bind = |name: &str, init: Option<&crate::ast::expr::Expression>| {
+    let mut bind = |name: &str, data_type: &DataType, init: Option<&Expression>| {
         // A parameter with no default (`#(parameter int W)`) contributes
         // nothing — leave it unbound so the dimension stays unresolved
         // rather than silently binding zero.
         if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
-            params.insert(name.to_string(), v);
+            let value = class_const_value(Some(data_type), init, &params);
+            params.extend(class_const_bindings(name, Some(data_type), value, &params));
         }
     };
     for p in &c.params {
-        if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+        if let ParameterKind::Data {
+            data_type,
+            assignments,
+        } = &p.kind
+        {
             for a in assignments {
-                bind(&a.name.name, a.init.as_ref());
+                bind(&a.name.name, data_type, a.init.as_ref());
             }
         }
     }
@@ -782,9 +829,13 @@ pub(super) fn class_const_scope(
     // property declared after them.
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
+            if let ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
                 for a in assignments {
-                    bind(&a.name.name, a.init.as_ref());
+                    bind(&a.name.name, data_type, a.init.as_ref());
                 }
             }
         }
